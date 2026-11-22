@@ -44,9 +44,29 @@
 #include <bcmwifi_channels.h>
 #include <monitormode.h>        // defitionons such as MONITOR_...
 
+#define RADIOTAP_VENDOR
 #include <ieee80211_radiotap.h>
 
 #define PLCP_HDR_LEN 6
+
+struct d11rxhdr {
+    uint16 RxFrameSize;
+    uint16 reserved_02;
+    uint16 PhyRxStatus_0;
+    uint16 PhyRxStatus_1;
+    uint16 PhyRxStatus_2;
+    uint16 PhyRxStatus_3;
+    uint16 PhyRxStatus_4;
+    uint16 PhyRxStatus_5;
+    uint16 RxStatus1;
+    uint16 RxStatus2;
+    uint16 RxTSFTime;
+    uint16 RxChan;
+} __attribute__((packed));
+
+struct wlc_d11rxhdr {
+    struct d11rxhdr rxhdr;
+} __attribute__((packed));
 
 static void
 wl_sendup_multiif(struct wl_info *wl, struct sk_buff *p)
@@ -70,15 +90,17 @@ channel2freq(struct wl_info *wl, unsigned int channel)
 }
 
 static void
-wl_monitor_radiotap(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p)
+wl_monitor_radiotap(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p,
+     const struct wlc_d11rxhdr *wrxh)
 {
     const unsigned int header_len = sizeof(struct nexmon_radiotap_header);
 
     if (p->len < PLCP_HDR_LEN)
         return;
 
-    const unsigned int frame_len = p->len - PLCP_HDR_LEN;
-    const unsigned int capture_len = header_len + frame_len;
+    const unsigned int phy_len = 2;
+    const unsigned int vendor_len = phy_len + PLCP_HDR_LEN;
+    const unsigned int capture_len = header_len + phy_len + p->len;
 
     if (capture_len > 0xffffu)
         return;
@@ -93,14 +115,15 @@ wl_monitor_radiotap(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p)
 
     frame->header.it_version = 0;
     frame->header.it_pad = 0;
-    frame->header.it_len = header_len;
+    frame->header.it_len = header_len + vendor_len;
     frame->header.it_present =
           (1 << IEEE80211_RADIOTAP_TSFT)
         | (1 << IEEE80211_RADIOTAP_FLAGS)
         | (1 << IEEE80211_RADIOTAP_RATE)
         | (1 << IEEE80211_RADIOTAP_CHANNEL)
         | (1 << IEEE80211_RADIOTAP_DBM_ANTSIGNAL)
-        | (1 << IEEE80211_RADIOTAP_DBM_ANTNOISE);
+        | (1 << IEEE80211_RADIOTAP_DBM_ANTNOISE)
+        | (1 << IEEE80211_RADIOTAP_VENDOR_NAMESPACE);
     frame->tsf.tsf_l = sts->mactime;
     frame->tsf.tsf_h = 0;
     frame->flags = IEEE80211_RADIOTAP_F_FCS;
@@ -120,15 +143,27 @@ wl_monitor_radiotap(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p)
     frame->dbm_antsignal = sts->signal;
     frame->dbm_antnoise = sts->noise;
 
-    memcpy((uint8 *)p_new->data + header_len,
-           p->data + PLCP_HDR_LEN, frame_len);
+    frame->vendor_oui[0] = 'N';
+    frame->vendor_oui[1] = 'E';
+    frame->vendor_oui[2] = 'X';
+    frame->vendor_sub_namespace = 1;
+    frame->vendor_skip_length = vendor_len;
+
+    uint16 phy_status = wrxh->rxhdr.PhyRxStatus_0;
+    uint8 *payload = (uint8 *)p_new->data + header_len;
+
+    payload[0] = (uint8)phy_status;
+    payload[1] = (uint8)(phy_status >> 8);
+
+    memcpy(payload + phy_len, p->data, p->len);
 
     p_new->flags |= 0x80u;
     wl_sendup_multiif(wl, p_new);
 }
 
 void
-wl_monitor_hook(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p) {
+wl_monitor_hook(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p,
+    const struct wlc_d11rxhdr *wrxh) {
     unsigned char monitor = wl->wlc->monitor & 0xFF;
 
     if (monitor & MONITOR_STS) {
@@ -147,7 +182,7 @@ wl_monitor_hook(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p) {
     }
 
     if (monitor & MONITOR_RADIOTAP) {
-        wl_monitor_radiotap(wl, sts, p);
+        wl_monitor_radiotap(wl, sts, p, wrxh);
 
         /* Firmware 7_45_206 skips RX cleanup when pub[0x40] is zero. */
         const uint8 *pub = (const uint8 *)wl->wlc->pub;
@@ -174,9 +209,18 @@ wl_monitor_hook(struct wl_info *wl, struct wl_rxsts *sts, struct sk_buff *p) {
     }
 }
 
+__attribute__((naked))
+void wl_monitor_hook_get_wrxh(void)
+{
+    __asm__(
+        "mov r3, r6\n"
+        "b.w wl_monitor_hook\n"
+    );
+}
+
 // Hook the call to wl_monitor in wlc_monitor
 __attribute__((at(0x1A6C98, "", CHIP_VER_BCM43455c0, FW_VER_7_45_206)))
-BLPatch(wl_monitor_hook, wl_monitor_hook);
+BLPatch(wl_monitor_hook, wl_monitor_hook_get_wrxh);
 
 // when the hnd_pkt_dup function is called in wlc_monitor_amsdu, we want to reserve enough space to prepend our header
 sk_buff *
