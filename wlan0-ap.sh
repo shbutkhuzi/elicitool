@@ -14,6 +14,7 @@ write_hostapd_config() {
     printf 'interface=%s\n' "$interface"
     cat <<'HOSTAPD_CONFIG'
 driver=nl80211
+ctrl_interface=/run/hostapd
 ssid=elicitool
 country_code=FR
 ieee80211d=1
