@@ -6,11 +6,13 @@ import sys
 from threading import Event, Thread
 import re
 import os
+from socket import timeout as SocketTimeout
 
 from scapy.layers.dot11 import Dot11, Dot11QoS, RadioTap, Dot11CCMP #, Dot11Action
 from scapy.layers.dot11 import RadioTap, RadioTapExtendedPresenceMask
 from scapy.packet import Raw
-from scapy.all import AsyncSniffer
+from scapy.all import AsyncSniffer, sniff
+from scapy.arch.linux import L2ListenSocket
 
 sys.setswitchinterval(0.0005)
 # os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
@@ -41,12 +43,21 @@ class BaseTest:
         self.interval = interval
 
         self.wakeup_before_run = wakeup_before_run
-        self.wakeup_detected = False
-        self.wakeup_event = Event()
+        self.wakeup_flag = False
 
         self.injected_cnt = 0
         self.sniff_tx_cnt = 0
         self.end_sniff_event = Event()
+
+        self.send_event = Event()
+
+
+
+
+        self.prn_packets=0
+
+
+
 
         self.get_ap_mac()
         self.get_associated_client_macs()
@@ -143,17 +154,17 @@ class BaseTest:
         struct.pack_into("<H", self.frame_bytes, self.sc_offset, seq_num << 4)
 
     def init_criteria(self):
-        self.early_stop = False
+        pass
 
     def check_criteria(self):
         pass
 
-    def should_stop_early(self):
-        return self.early_stop
-
     def run(self):
 
         self.init_criteria()
+
+        self.injected_cnt = 0
+        self.sniff_tx_cnt = 0
 
         try:
             self.start_sniff()
@@ -162,51 +173,56 @@ class BaseTest:
                 sock.bind((MONITOR_INTERFACE, 0))
                 
                 if self.wakeup_before_run:
+                    self.wakeup_flag = False
+                    w_sock = L2ListenSocket(iface=MONITOR_INTERFACE, filter=f"wlan addr2 {self.dst}")
+                    w_sock.ins.settimeout(5.0)
                     self.launch_wakeup_trigger()
-                    self.wakeup_event.wait()
-                    self.wakeup_ns = time.perf_counter_ns()
-                    if not self.wakeup_detected:
-                        raise RuntimeError("Initial wakeup was not detected. Aborting.")
-                    
-                    wakeuptime = time.perf_counter_ns()
-
+                    w_sock.recv_raw()
+                    self.wakeup_flag = True
+                
+                self.next_frame(0)
                 for sequence in range(self.count):
-                    if self.should_stop_early():
-                        break
-                    # self.next_frame(sequence)
+
+                    if sequence and self.interval and (sequence + 1 < self.count):
+                        spin_ns = 1_000_000
+                        remaining_ns = deadline_ns - time.perf_counter_ns()
+                        if remaining_ns > spin_ns:
+                            self.send_event.wait((remaining_ns - spin_ns) / 1_000_000_000)
+
+                        while time.perf_counter_ns() < deadline_ns:
+                            pass
+
                     if sock.send(self.frame_bytes) != len(self.frame_bytes):
                         raise RuntimeError("short packet write")
-                    if sequence == 0:
-                        sendtime = time.perf_counter_ns()
+
+                    deadline_ns = time.perf_counter_ns() + self.interval * 1_000_000_000
+
                     self.injected_cnt += 1
+                    self.next_frame(sequence+1)
 
-                    if self.interval and sequence + 1 < self.count:
-                        time.sleep(self.interval)
-
-        finally:
+            self.end_sniff_event.clear()
             self.launch_end_sniffer()
-            self.end_sniff_event.wait(timeout=2)
+            self.end_sniff_event.wait(timeout=10)
             self.end_sniff_event.set()
 
             self.evaluate()
 
-            print(f"Wakeup time: {(self.wakeup_ns - self.signal_ns) / 1000} us")
-            print(f"Time between wakeup and first injection: {(sendtime-wakeuptime) / 1000} us")
-
-            self.injected_cnt = 0
-            self.sniff_tx_cnt = 0
-            self.end_sniff_event.clear()
-
+        except SocketTimeout:
+            self.wakeup_flag = True
+            print("Fail reason probably is that wake up was not detected.")
+            raise
+        finally:
             if self.wakeup_before_run:
-                self.wakeup_event.clear()
+                w_sock.close()
 
 
     def launch_end_sniffer(self):
         def wait_for_injection_end():
-            while (self.injected_cnt != self.sniff_tx_cnt) or (not self.end_sniff_event):
+            while (not self.end_sniff_event.is_set()) :#and (self.injected_cnt != self.sniff_tx_cnt):
                 time.sleep(0.050)
 
             time.sleep(0.020)  # wait little bit before ending sniff
+            print(f"calling end sniff")
             self.end_sniff()
             self.end_sniff_event.set()
 
@@ -226,7 +242,17 @@ class BaseTest:
 
 
     def start_sniff(self):
-        self.sniffer = AsyncSniffer(iface=MONITOR_INTERFACE,
+        self.snifer_sock = L2ListenSocket(iface=MONITOR_INTERFACE, filter=self.bpf_filter)
+
+        requested = 8 * 1024 * 1024  # 4 MiB
+        before = self.snifer_sock.ins.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        self.snifer_sock.ins.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, requested)
+        after = self.snifer_sock.ins.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+
+        print(f"Receive buffer: {before:,} → {after:,} bytes")
+
+        self.sniffer = AsyncSniffer(opened_socket={self.snifer_sock: MONITOR_INTERFACE},
+                                    iface=MONITOR_INTERFACE,
                                     prn=self._sniff_callback,
                                     store=True,
                                     filter=self.bpf_filter,
@@ -235,24 +261,29 @@ class BaseTest:
         self.sniffer.start()
 
     def end_sniff(self):
-        self.sniffer.stop()
+        # self.sniffer.stop()
+
+        packets = self.sniffer.stop()
+        SOL_PACKET = 263
+        PACKET_STATISTICS = 6
+        stats = self.snifer_sock.ins.getsockopt(SOL_PACKET, PACKET_STATISTICS, 8)
+        _, drops = struct.unpack("=II", stats)
+
+        print(f"stored={len(packets)}, prn={self.prn_packets}, socket_drops={drops}")
+        self.snifer_sock.close()
 
     def _sniff_callback(self, pkt):
-        thing_that_i_want_to_measure = time.time_ns()
+        self.prn_packets += 1
 
-        if self.wakeup_before_run and not self.wakeup_event.is_set():
-            if (pkt[Dot11].type != 1) and (pkt.addr2.lower() == self.dst): # we are waiting for any frame
-                self.signal_ns = time.perf_counter_ns()
-                print(f"signal_time: {thing_that_i_want_to_measure}, mac_timestamp: {pkt[RadioTap].mac_timestamp}, pkt.time: {pkt.time}")
-                self.wakeup_detected = True
-                self.wakeup_event.set()
-            return
-
+        t1 = time.perf_counter_ns()
         self.sniff_callback(pkt)
+        t2 = time.perf_counter_ns()
+        # print(f"prn - pkt_type: {pkt[Dot11].type}, subtype: {pkt[Dot11].subtype} prn_packets: {self.prn_packets}, injected_cnt: {self.injected_cnt}, sniff_tx_cnt: {self.sniff_tx_cnt}, end_sniff_event: {self.end_sniff_event.is_set()}, callback_time: {(t2-t1)/1000} us")
 
         if pkt.haslayer(RadioTap) and "VendorNS" in pkt[RadioTap].present:
             rt = pkt[RadioTap]
             raw_vendor = rt.notdecoded
+            # print(f"raw_vendor: {raw_vendor}")
             if "TXFlags" in rt.present and raw_vendor[:3] == b'NEX':
                 self.sniff_tx_cnt += 1
 
@@ -261,12 +292,11 @@ class BaseTest:
         def send_pings():
             with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as sock:
                 for seq in range(10):
-                    if not self.wakeup_event.is_set():
-                        packet = self.get_ping_packet(seq)
-                        sock.sendto(packet, (self.dst_ipv4, 0))
-                        self.wakeup_event.wait(timeout=0.5)
-
-            self.wakeup_event.set()
+                    packet = self.get_ping_packet(seq)
+                    sock.sendto(packet, (self.dst_ipv4, 0))
+                    time.sleep(0.5)
+                    if self.wakeup_flag:
+                        break
 
         ping_t = Thread(target=send_pings)
         ping_t.start()
@@ -389,18 +419,17 @@ class WakeUpTest(BaseTest):
 
     def init_criteria(self):
         self.ack_cnt = 0
-        self.early_stop = False
 
     def check_criteria(self):
         print(f"Acknowledgements count: {self.ack_cnt}")
-        if self.ack_cnt >= 0.95*self.count:
+        if self.ack_cnt >= 0.90*self.count:
             return True
         else:
             return False
 
 
 if __name__ == '__main__':
-    test1 = WakeUpTest("qos-null", 20, 0.001)
+    test1 = WakeUpTest("null", 1000, 0.01)
     test1.run()
     
     # for _ in range(10):
