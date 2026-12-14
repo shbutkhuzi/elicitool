@@ -4,6 +4,7 @@ set -euo pipefail
 unit=wlan0-ap.service
 interface=wlan0
 address=192.168.77.1/24
+ap_mac=fe:aa:bb:cc:dd:ee
 
 die() {
     printf '%s\n' "$*" >&2
@@ -12,6 +13,7 @@ die() {
 
 write_hostapd_config() {
     printf 'interface=%s\n' "$interface"
+    printf 'bssid=%s\n' "$ap_mac"
     cat <<'HOSTAPD_CONFIG'
 driver=nl80211
 ctrl_interface=/run/hostapd
