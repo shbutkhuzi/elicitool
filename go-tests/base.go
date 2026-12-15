@@ -8,6 +8,7 @@ import (
 	"time"
 	"bytes"
 	"os"
+	"strings"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
@@ -18,14 +19,12 @@ import (
 
 
 type EliciTest struct{
-	src    			net.HardwareAddr
-	dst  			net.HardwareAddr
-	dstIPv4			netip.Addr
-	frameCount		int
-	frameInterval	time.Duration
-	duration		time.Duration
-	apMac			net.HardwareAddr
-	pingWakeup 		bool
+	elicitFrames  		[]*ElicitFrame
+	dstMac  			net.HardwareAddr
+	dstIPv4				netip.Addr
+	apMac				net.HardwareAddr
+	pingWakeup 			bool
+	initialInterval 	time.Duration
 }
 
 type ElicitState int
@@ -33,6 +32,7 @@ type ElicitState int
 const (
 	RxHandlerReady ElicitState = iota
 	StaAwake
+	TxDone
 )
 
 func (e EliciTest) sender(ch chan ElicitState) {
@@ -42,11 +42,6 @@ func (e EliciTest) sender(ch chan ElicitState) {
 	    log.Fatal(err)
 	}
 	defer txHandle.Close()
-
-	frameBytes, err := buildNullFrame(e.src, e.dst)
-	if err != nil {
-	    log.Fatal(err)
-	}
 
 	if e.pingWakeup {
 
@@ -73,8 +68,9 @@ func (e EliciTest) sender(ch chan ElicitState) {
 
 		dst := &net.IPAddr{IP: e.dstIPv4.AsSlice()}
 
-		<- ch
-
+		if value := <- ch; value != RxHandlerReady {
+			log.Fatalf("Unexpected channel value in sender: %v\n", value)
+		}
 
 		pingCnt := 5
 		pingInterval := 500*time.Millisecond
@@ -120,32 +116,76 @@ func (e EliciTest) sender(ch chan ElicitState) {
 	// log.Println("proceeding with injection")
 
 	startTime := time.Now()
-	endTime   := startTime.Add(e.duration)
-	deadline  := startTime
-	for i := 0; (e.frameCount != 0 && i < e.frameCount) || (e.frameCount == 0); i++ {
+	endTime   := startTime
+	for i, f := range e.elicitFrames {
+		if f.injectionCount != 0 {
+			f.injectionEnd = startTime.Add(time.Duration(f.injectionCount)*f.injectionInterval)
+		} else {
+			f.injectionEnd = startTime.Add(f.injectionDuration)
+		}
+
+		if f.injectionEnd.After(endTime) {
+			endTime = f.injectionEnd
+		}
+
+		f.nextSubmissionDeadline = startTime.Add(time.Duration(i)*e.initialInterval)
+	}
+
+	// fmt.Printf("startTime: %v, endTime: %v\n", startTime, endTime)
+	// fmt.Printf("first frame submission deadline: %v\n", e.elicitFrames[0].nextSubmissionDeadline)
+
+	frameIndex := 0
+	nextDeadline := e.elicitFrames[0].nextSubmissionDeadline
+	for i := 0; nextDeadline.Before(endTime); i++ {
+		
+		waitUntil(nextDeadline)
 
 		sendTime := time.Now()
-		if err := txHandle.WritePacketData(frameBytes); err != nil {
-			log.Fatalf("error sending a frame: %v", err)
+		if err := txHandle.WritePacketData(e.elicitFrames[frameIndex].frameBytes); err != nil {
+			fmt.Errorf("error submitting a frame: %v", err)
 		}
-		// if i == 0 {
-		// 	log.Printf("first submission time: %v", sendTime)
-		// }
-
-        deviation := sendTime.Sub(deadline)
-		if i > 0 && deviation > 100*time.Microsecond {
+		deviation := sendTime.Sub(nextDeadline)
+		// fmt.Printf("iteration %d deviation %v\n", i, deviation)
+		if deviation > 100*time.Microsecond {
 			fmt.Printf(
                 "iteration %d missed deadline by %v\n",
                 i, deviation,
             )
 		}
 
-		deadline = startTime.Add(time.Duration(i+1)*e.frameInterval)
-		if e.duration != 0 && deadline.After(endTime){
-			break
+		e.elicitFrames[frameIndex].
+			nextSubmissionDeadline = e.elicitFrames[frameIndex].
+										nextSubmissionDeadline.
+										Add(e.elicitFrames[frameIndex].injectionInterval)
+
+		// fmt.Printf("next submission deadline after first iteration: %v\n", e.elicitFrames[frameIndex].nextSubmissionDeadline)
+
+		frameIndex, nextDeadline = findEarliestFrame(endTime, e.elicitFrames)
+	}
+
+	ch <- TxDone
+}
+
+func findEarliestFrame(endTime time.Time, elicitFrames []*ElicitFrame) (int, time.Time) {
+	
+	var earliest time.Time
+
+	frameIndex := 0
+	first := true
+
+	for i, f := range elicitFrames {
+		if !f.injectionEnd.After(endTime) {
+			if first {
+				earliest = f.nextSubmissionDeadline
+				first = false
+			} else if f.nextSubmissionDeadline.Before(earliest) {
+				earliest = f.nextSubmissionDeadline
+				frameIndex = i
+			}
 		}
-		waitUntil(deadline)
-    }
+	}
+
+	return frameIndex, earliest
 }
 
 func (e EliciTest) run() {
@@ -153,11 +193,12 @@ func (e EliciTest) run() {
 	ch := make(chan ElicitState)
 	go e.sender(ch)
 
-	// rxHandle, err := pcap.OpenLive(ifaceMon, 65535, false, pcap.BlockForever)
-	// if err != nil {
-	// 	log.Fatalf("open %s: %v", ifaceMon, err)
-	// }
-	// defer rxHandle.Close()
+	rxStatHandle, err := pcap.OpenLive(ifaceMon, 65535, true, pcap.BlockForever)
+	if err != nil {
+	    log.Fatal(err)
+	}
+	defer rxStatHandle.Close()
+
 
 	inactive, err := pcap.NewInactiveHandle(ifaceMon)
 	if err != nil {
@@ -186,19 +227,21 @@ func (e EliciTest) run() {
 	linkType := rxHandle.LinkType()
 	source := gopacket.NewPacketSource(rxHandle, linkType)
 
-	bpfFilter := fmt.Sprintf(`
-		wlan addr2 %s or wlan addr1 %s or 
-		wlan addr2 %s or wlan addr1 %s
-		`, e.src, e.src, e.dst, e.dst)
+	// BPF filter
+	conditions := []string{fmt.Sprintf("(wlan addr2 %s or wlan addr1 %s)", e.dstMac, e.dstMac)}
+	for _, f := range e.elicitFrames {
+		condition := fmt.Sprintf("(wlan addr2 %s or wlan addr1 %s)", f.srcMac, f.srcMac)
+		conditions = append(conditions, condition)
+	}
+	bpfFilter := strings.Join(conditions, " or ")
+
+	// fmt.Printf("BPF filter: %v\n", bpfFilter)
+
 	if err := rxHandle.SetBPFFilter(bpfFilter); err != nil {
 	    log.Fatal(err)
 	}
 
 	if e.pingWakeup {
-		// bpfFilter := fmt.Sprintf("wlan addr2 %s", e.dst)
-		// if err := rxHandle.SetBPFFilter(bpfFilter); err != nil {
-		// 	log.Fatalf("Error setting bpf filter: %v", err)
-		// }
 
 		ch <- RxHandlerReady
 		pingStart := time.Now()
@@ -216,7 +259,7 @@ func (e EliciTest) run() {
 		    }
 
 		    if frame, ok := packet.Layer(layers.LayerTypeDot11).(*layers.Dot11); ok {
-		        if bytes.Equal(frame.Address2, e.dst) {
+		        if bytes.Equal(frame.Address2, e.dstMac) {
 
 		            // detectedTime := time.Now()
 
@@ -236,109 +279,207 @@ func (e EliciTest) run() {
 
 	}
 
-	// meas := time.Now()
-	// bpfFilter := fmt.Sprintf(`
-	// 	wlan addr2 %s or wlan addr1 %s or 
-	// 	wlan addr2 %s or wlan addr1 %s
-	// 	`, e.src, e.src, e.dst, e.dst)
-	// if err := rxHandle.SetBPFFilter(bpfFilter); err != nil {
-	//     log.Fatal(err)
-	// }
-	// elapsed := time.Since(meas)
-	// log.Printf("bpffilterset time: %s\n", elapsed)
-
 	// ch <- RxHandlerReady
 	// startTime := time.Now()
+
+	packets := source.Packets()
+
+	examineLoop:
 	for {
-	    packet, err := source.NextPacket()
-	    if err != nil {
-	        log.Fatal(err)
+	    select {
+	    case packet, ok := <-packets:
+	        if !ok {
+	            return
+	        }
+
+	        if frame, ok := packet.Layer(layers.LayerTypeDot11).(*layers.Dot11); ok {
+			    timestamp := packet.Metadata().Timestamp.Format("15:04:05.000000")
+				fmt.Printf("%s  %5d bytes", timestamp, len(packet.Data()))
+			    fmt.Printf("%20v  TA: %6v  RA: %6v",
+			        frame.Type,
+			        frame.Address2,
+			        frame.Address1,
+			    )
+
+				fmt.Println()
+			}
+
+	    case value, ok := <-ch:
+	        if !ok {
+	            return
+	        }
+
+	        if value != TxDone {
+	            log.Fatalf("Unexpected channel value: %v\n", value)
+	        } else {
+	        	break examineLoop
+	        }
 	    }
-
-	    // if packet.Metadata().Timestamp.Before(startTime) {
-	    //     continue
-	    // }
-
-	    // examination
-
-	    if frame, ok := packet.Layer(layers.LayerTypeDot11).(*layers.Dot11); ok {
-		    timestamp := packet.Metadata().Timestamp.Format("15:04:05.000000")
-			fmt.Printf("%s  %5d bytes", timestamp, len(packet.Data()))
-		    fmt.Printf("%20v  TA: %6v  RA: %6v",
-		        frame.Type,
-		        frame.Address2,
-		        frame.Address1,
-		    )
-
-			fmt.Println()
-		}
-
-		// stats, err := rxHandle.Stats()
-		// if err != nil {
-		//     log.Fatal(err)
-		// }
-
-		// fmt.Printf("Received: %d\n", stats.PacketsReceived)
-		// fmt.Printf("Dropped: %d\n", stats.PacketsDropped)
-		// fmt.Printf("Interface dropped: %d\n", stats.PacketsIfDropped)
-
 	}
+
+
+	// for {
+	//     packet, err := source.NextPacket()
+	//     if err != nil {
+	//         log.Fatal(err)
+	//     }
+
+	//     // if packet.Metadata().Timestamp.Before(startTime) {
+	//     //     continue
+	//     // }
+
+	//     // examination
+
+	//     if frame, ok := packet.Layer(layers.LayerTypeDot11).(*layers.Dot11); ok {
+	// 	    timestamp := packet.Metadata().Timestamp.Format("15:04:05.000000")
+	// 		fmt.Printf("%s  %5d bytes", timestamp, len(packet.Data()))
+	// 	    fmt.Printf("%20v  TA: %6v  RA: %6v",
+	// 	        frame.Type,
+	// 	        frame.Address2,
+	// 	        frame.Address1,
+	// 	    )
+
+	// 		fmt.Println()
+	// 	}
+
+	// 	// stats, err := rxHandle.Stats()
+	// 	// if err != nil {
+	// 	//     log.Fatal(err)
+	// 	// }
+
+	// 	// fmt.Printf("Received: %d\n", stats.PacketsReceived)
+	// 	// fmt.Printf("Dropped: %d\n", stats.PacketsDropped)
+	// 	// fmt.Printf("Interface dropped: %d\n", stats.PacketsIfDropped)
+
+	// }
 
 }
 
 
-
-func NewEliciTest(src string, count int, interval time.Duration, duration time.Duration) *EliciTest{
-
-	if (count != 0) && (duration != 0) {
-		log.Fatalf("count and duration can not be both non-zero. count: %v, duration: %v", count, duration)
-	} else if (count == 0) && (duration == 0) {
-		log.Fatalf("count and duration can not be both zeros")
-	}
+func NewEliciTest(elicitFrames []*ElicitFrame, initialInterval time.Duration, pingWakeup bool, targetMac net.HardwareAddr) *EliciTest{
 	
 	apMac, err := getIfaceMac(ifaceAP)
 	if err != nil {
 		log.Fatalf("error getting ap mac: %v", err)
 	}
 
-	var srcMac net.HardwareAddr
-	if src == "" {
-		srcMac = apMac
-	} else {
-		srcMac, err = net.ParseMAC(src)
-		if err != nil {
-			log.Fatalf("invalid MAC address %v: %v", src, err)
+	clientMacs, err := getConnectedClients(ifaceAP)
+	if err != nil {
+		log.Fatalf("Error getting client Mac addresses: %v", err)
+	}
+
+	if len(clientMacs) == 0 {
+		log.Fatalf("No associated client")
+	} else if len(clientMacs) > 1 && targetMac == nil{
+		log.Fatalf("More than one associated client and no targetMac. Associated clients: %v", clientMacs)
+	} else if len(clientMacs) > 1 && targetMac != nil{
+		found := false
+		for _, clientMac := range clientMacs {
+			if bytes.Equal(targetMac, clientMac){
+				found = true
+				break
+			}
 		}
+		if !found {
+			log.Fatalf("targetMac %v was not found among associated clients: %v", targetMac, clientMacs)
+		}
+	} else {
+		targetMac = clientMacs[0]
 	}
 
-	macs, err := getConnectedClients(ifaceAP)
+	var dstMac net.HardwareAddr
+
+ 	for i, f := range elicitFrames {
+
+ 		if f.dstMac == nil {
+ 			f.dstMac = targetMac
+ 		}
+
+ 		if i == 0 {
+ 			dstMac = f.dstMac
+ 			if targetMac != nil && !bytes.Equal(targetMac, dstMac) {
+ 				log.Fatalf("targetMac (%v) differs from dstMac (%v) of frame %v", targetMac, f.dstMac, i)
+ 			}
+ 		} else if !bytes.Equal(dstMac, f.dstMac) {
+ 			log.Fatalf("Frame %d contains destination Mac address - %v that is different of frame 0 - %v", i, f.dstMac, dstMac)
+ 		}
+
+ 		if f.srcMac == nil {
+ 			f.srcMac = apMac
+ 		}
+
+ 		if err := f.build(); err != nil {
+ 			log.Fatalf("Error while building frame: %v", err)
+ 		}
+	}
+
+	dstIPv4, err := findIPv4ByMAC(dnsLeases, targetMac)
 	if err != nil {
-		log.Fatalf("error getting client Mac addresses: %v", err)
+		log.Fatalf("DNS Lookup failed for client %v: %v", targetMac, err)
 	}
 
-	if len(macs) == 0 {
-		log.Fatalf("no associated client")
-	} 
-	if len(macs) > 1 {
-		log.Fatalf("more than one associated client: %v", macs)
-	}
-
-	ip, err := findIPv4ByMAC(dnsLeases, macs[0])
-	if err != nil {
-		log.Fatalf("DNS Lookup failed for client %v: %v", macs[0], err)
-	}
-
-	fmt.Printf("Using src: %v, dst: %v, count: %v, interval: %v\n", srcMac, macs[0], count, interval)
-
-	return &EliciTest{
-		src:			srcMac,
-		dst:			macs[0],
-		dstIPv4:		ip,
-		frameCount:		count,
-		frameInterval:	interval,
-		duration:		duration,
-		apMac:			apMac,
-		pingWakeup:		true,
+	return &EliciTest {
+		elicitFrames:  		elicitFrames,
+		dstMac:  			targetMac,
+		dstIPv4:			dstIPv4,
+		apMac:				apMac,
+		pingWakeup: 		pingWakeup,
+		initialInterval: 	initialInterval,
 	}
 }
+
+
+// func NewEliciTest(src string, count int, interval time.Duration, duration time.Duration) *EliciTest{
+
+// 	if (count != 0) && (duration != 0) {
+// 		log.Fatalf("count and duration can not be both non-zero. count: %v, duration: %v", count, duration)
+// 	} else if (count == 0) && (duration == 0) {
+// 		log.Fatalf("count and duration can not be both zeros")
+// 	}
+	
+// 	apMac, err := getIfaceMac(ifaceAP)
+// 	if err != nil {
+// 		log.Fatalf("error getting ap mac: %v", err)
+// 	}
+
+// 	var srcMac net.HardwareAddr
+// 	if src == "" {
+// 		srcMac = apMac
+// 	} else {
+// 		srcMac, err = net.ParseMAC(src)
+// 		if err != nil {
+// 			log.Fatalf("invalid MAC address %v: %v", src, err)
+// 		}
+// 	}
+
+// 	macs, err := getConnectedClients(ifaceAP)
+// 	if err != nil {
+// 		log.Fatalf("error getting client Mac addresses: %v", err)
+// 	}
+
+// 	if len(macs) == 0 {
+// 		log.Fatalf("no associated client")
+// 	} 
+// 	if len(macs) > 1 {
+// 		log.Fatalf("more than one associated client: %v", macs)
+// 	}
+
+// 	ip, err := findIPv4ByMAC(dnsLeases, macs[0])
+// 	if err != nil {
+// 		log.Fatalf("DNS Lookup failed for client %v: %v", macs[0], err)
+// 	}
+
+// 	fmt.Printf("Using src: %v, dst: %v, count: %v, interval: %v\n", srcMac, macs[0], count, interval)
+
+// 	return &EliciTest{
+// 		src:			srcMac,
+// 		dst:			macs[0],
+// 		dstIPv4:		ip,
+// 		frameCount:		count,
+// 		frameInterval:	interval,
+// 		duration:		duration,
+// 		apMac:			apMac,
+// 		pingWakeup:		true,
+// 	}
+// }
 

@@ -49,6 +49,8 @@ type ElicitFrame struct {
 	phyBW  					ElicitFramePhyBW
 	phyScramblingSeed  		uint8
 	frameBytes				[]byte
+	nextSubmissionDeadline	time.Time
+	injectionEnd 			time.Time
 }
 
 
@@ -69,22 +71,38 @@ func NewElicitFrame(srcMac net.HardwareAddr,
 		log.Fatalf("injectionCount and injectionDuration can not be both zeros")
 	}
 
+	return &ElicitFrame{
+		srcMac:				srcMac,
+		dstMac:				dstMac,
+		frameType:			frameType,
+		injectionInterval:  injectionInterval,
+		injectionCount: 	injectionCount,
+		injectionDuration:  injectionDuration,
+		phyFormat:			phyFormat,
+		phyRate:			phyRate,
+		phyBW:				phyBW,
+		phyScramblingSeed:  phyScramblingSeed,
+	}, nil
+}
+
+
+func (f *ElicitFrame) build() error {
 	buffer := gopacket.NewSerializeBuffer()
 	opts := gopacket.SerializeOptions{FixLengths: true}
 
 	dot11 := &layers.Dot11{
-        Type:           frameType,
+        Type:           f.frameType,
         Flags:          layers.Dot11FlagsMD | layers.Dot11FlagsWEP,
-        Address1:       dstMac,
-        Address2:       srcMac,
-        Address3:       srcMac,
+        Address1:       f.dstMac,
+        Address2:       f.srcMac,
+        Address3:       f.srcMac,
         SequenceNumber: 0,
         FragmentNumber: 0,
     }
 
     var err error
 
-	switch frameType {
+	switch f.frameType {
 	case layers.Dot11TypeDataNull:
 		err = gopacket.SerializeLayers(
 	        buffer, opts, dot11,
@@ -99,35 +117,23 @@ func NewElicitFrame(srcMac net.HardwareAddr,
 	case layers.Dot11TypeData:
 		
 	default:
-		log.Fatalf("Frame type %v not implemented", frameType)
+		log.Fatalf("Frame type %v not implemented", f.frameType)
 	}
 
 	if err != nil {
-	    return nil, err
+	    return err
 	}
 
-	ratespec := getBroadcomRatespec(phyFormat, phyRate, phyBW)
-	radiotap := getRadiotap(ratespec, phyScramblingSeed)
+	ratespec := getBroadcomRatespec(f.phyFormat, f.phyRate, f.phyBW)
+	radiotap := getRadiotap(ratespec, f.phyScramblingSeed)
 
 	macHeader := buffer.Bytes()
 
-	frameBytes := make([]byte, 0, len(radiotap)+len(macHeader))
-	frameBytes = append(frameBytes, radiotap...)
-	frameBytes = append(frameBytes, macHeader...)
+	f.frameBytes = make([]byte, 0, len(radiotap)+len(macHeader))
+	f.frameBytes = append(f.frameBytes, radiotap...)
+	f.frameBytes = append(f.frameBytes, macHeader...)
 
-	return &ElicitFrame{
-		srcMac:				srcMac,
-		dstMac:				dstMac,
-		frameType:			frameType,
-		injectionInterval:  injectionInterval,
-		injectionCount: 	injectionCount,
-		injectionDuration:  injectionDuration,
-		phyFormat:			phyFormat,
-		phyRate:			phyRate,
-		phyBW:				phyBW,
-		phyScramblingSeed:  phyScramblingSeed,
-		frameBytes: 		frameBytes,
-	}, nil
+	return nil
 }
 
 
