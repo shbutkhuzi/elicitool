@@ -13,6 +13,7 @@ import (
 	"github.com/mdlayher/wifi"
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"encoding/binary"
 )
 
 
@@ -168,4 +169,35 @@ func buildNullFrame(src net.HardwareAddr, dst net.HardwareAddr) ([]byte, error) 
     }
 
     return buffer.Bytes(), nil
+}
+
+func decodeNexmonVendor(packet gopacket.Packet) *layers.VendorNamespace {
+    data := packet.Data()
+
+    rtLen := int(binary.LittleEndian.Uint16(data[2:4]))
+    rt := data[:rtLen]
+
+    offset := bytes.Index(rt[8:], []byte("NEX"))
+    if offset == -1 {
+        return nil
+    }
+    offset += 8
+
+    if offset+6 > len(rt) {
+        return nil
+    }
+
+    skipLen := binary.LittleEndian.Uint16(rt[offset+4 : offset+6])
+
+    end := offset + 6 + int(skipLen)
+    if end > len(rt) {
+        return nil
+    }
+
+    return &layers.VendorNamespace{
+        OUI:          rt[offset : offset+3],
+        SubNamespace: rt[offset+3],
+        SkipLength:   skipLen,
+        Contents:     rt[offset+6 : end],
+    }
 }

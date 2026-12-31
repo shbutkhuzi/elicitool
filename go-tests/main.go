@@ -2,9 +2,9 @@ package main
 
 import (
 	// "fmt"
-	"time"
 	"log"
 	"net"
+	"time"
 
 	"github.com/gopacket/gopacket/layers"
 )
@@ -17,9 +17,9 @@ func main() {
 		nil, //net.HardwareAddr{0xba, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa},
 		nil, //net.HardwareAddr{0xba, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
 		layers.Dot11TypeDataNull,
-		5 * time.Millisecond,
-		20,
-		0,
+		5*time.Millisecond,
+		2,
+		0, //15*time.Millisecond,
 		Legacy,
 		12,
 		BW_80MHz,
@@ -30,9 +30,9 @@ func main() {
 		net.HardwareAddr{0xba, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa},
 		nil, //net.HardwareAddr{0xba, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
 		layers.Dot11TypeDataQOSNull,
-		5 * time.Millisecond,
-		20,
-		0,
+		5*time.Millisecond,
+		2,
+		0, //15*time.Millisecond,
 		Legacy,
 		12,
 		BW_80MHz,
@@ -47,7 +47,7 @@ func main() {
 
 	test := NewEliciTest(
 		[]*ElicitFrame{nullframe, nullframe2},
-		2 * time.Millisecond,
+		2*time.Millisecond,
 		true,
 		nil,
 	)

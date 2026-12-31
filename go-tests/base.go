@@ -118,17 +118,18 @@ func (e EliciTest) sender(ch chan ElicitState) {
 	startTime := time.Now()
 	endTime   := startTime
 	for i, f := range e.elicitFrames {
+		f.nextSubmissionDeadline = startTime.Add(time.Duration(i)*e.initialInterval)
+
 		if f.injectionCount != 0 {
-			f.injectionEnd = startTime.Add(time.Duration(f.injectionCount)*f.injectionInterval)
+			f.injectionEnd = f.nextSubmissionDeadline.Add(time.Duration(f.injectionCount)*f.injectionInterval)
 		} else {
-			f.injectionEnd = startTime.Add(f.injectionDuration)
+			f.injectionEnd = f.nextSubmissionDeadline.Add(f.injectionDuration)
 		}
 
 		if f.injectionEnd.After(endTime) {
 			endTime = f.injectionEnd
 		}
-
-		f.nextSubmissionDeadline = startTime.Add(time.Duration(i)*e.initialInterval)
+		// fmt.Printf("frame %d nextSubmissionDeadline: %v\n", i, f.nextSubmissionDeadline)
 	}
 
 	// fmt.Printf("startTime: %v, endTime: %v\n", startTime, endTime)
@@ -137,7 +138,7 @@ func (e EliciTest) sender(ch chan ElicitState) {
 	frameIndex := 0
 	nextDeadline := e.elicitFrames[0].nextSubmissionDeadline
 	for i := 0; nextDeadline.Before(endTime); i++ {
-		
+		// fmt.Printf("about to submit frameIndex %d at time %v\n", frameIndex, e.elicitFrames[frameIndex].nextSubmissionDeadline)
 		waitUntil(nextDeadline)
 
 		sendTime := time.Now()
@@ -158,25 +159,26 @@ func (e EliciTest) sender(ch chan ElicitState) {
 										nextSubmissionDeadline.
 										Add(e.elicitFrames[frameIndex].injectionInterval)
 
-		// fmt.Printf("next submission deadline after first iteration: %v\n", e.elicitFrames[frameIndex].nextSubmissionDeadline)
+		// fmt.Printf("next submission deadline of frame %d: %v\n", frameIndex, e.elicitFrames[frameIndex].nextSubmissionDeadline)
 
 		frameIndex, nextDeadline = findEarliestFrame(endTime, e.elicitFrames)
+		// fmt.Printf("preparing frameIndex: %d, nextDeadline: %v\n", frameIndex, nextDeadline)
 	}
 
 	ch <- TxDone
 }
 
 func findEarliestFrame(endTime time.Time, elicitFrames []*ElicitFrame) (int, time.Time) {
-	
-	var earliest time.Time
 
-	frameIndex := 0
+	earliest := endTime.Add(time.Nanosecond)
+	frameIndex := -1
 	first := true
 
 	for i, f := range elicitFrames {
-		if !f.injectionEnd.After(endTime) {
+		if !f.injectionEnd.After(endTime) && f.nextSubmissionDeadline.Before(f.injectionEnd) {
 			if first {
 				earliest = f.nextSubmissionDeadline
+				frameIndex = i
 				first = false
 			} else if f.nextSubmissionDeadline.Before(earliest) {
 				earliest = f.nextSubmissionDeadline
@@ -304,6 +306,20 @@ func (e EliciTest) run() {
 				fmt.Println()
 			}
 
+			// if rt, ok := packet.Layer(layers.LayerTypeRadioTap).(*layers.RadioTap); ok {
+			//     for _, vendor := range rt.VendorValues {
+			//         fmt.Printf("OUI: %x ", vendor.OUI)
+			//         fmt.Printf("SubNamespace: %d ", vendor.SubNamespace)
+			//         fmt.Printf("SkipLength: %d ", vendor.SkipLength)
+			//         fmt.Printf("Contents: %x\n", vendor.Contents)
+			//     }
+			// }
+			
+			if vendor := decodeNexmonVendor(packet); vendor != nil {
+			    fmt.Printf("SubNamespace: %d ", vendor.SubNamespace)
+			    fmt.Printf("Payload: %x\n", vendor.Contents)
+			}
+
 	    case value, ok := <-ch:
 	        if !ok {
 	            return
@@ -316,6 +332,23 @@ func (e EliciTest) run() {
 	        }
 	    }
 	}
+
+	woBPFstats, err := rxStatHandle.Stats()
+	if err != nil {
+	    log.Fatal(err)
+	}
+
+	wBPFstats, err := rxHandle.Stats()
+	if err != nil {
+	    log.Fatal(err)
+	}
+
+	fmt.Printf("Packet ratio: %d/%d examined/all\n", wBPFstats.PacketsReceived, woBPFstats.PacketsReceived)
+
+	for {}
+
+	// fmt.Printf("Wo BPF Received: %5d Dropped: %5d Iface Dropped: %5d\n", woBPFstats.PacketsReceived, woBPFstats.PacketsDropped, woBPFstats.PacketsIfDropped)
+	// fmt.Printf("W  BPF Received: %5d Dropped: %5d Iface Dropped: %5d\n", wBPFstats.PacketsReceived, wBPFstats.PacketsDropped, wBPFstats.PacketsIfDropped)
 
 
 	// for {
@@ -354,7 +387,6 @@ func (e EliciTest) run() {
 	// }
 
 }
-
 
 func NewEliciTest(elicitFrames []*ElicitFrame, initialInterval time.Duration, pingWakeup bool, targetMac net.HardwareAddr) *EliciTest{
 	
