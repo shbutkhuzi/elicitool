@@ -20,7 +20,7 @@ dpkg-query -W -f='${db:Status-Status} ${binary:Package}\n' \
 ```
 
 6. `sudo apt update`
-7. `sudo apt install git libgmp3-dev gawk qpdf bison flex make autoconf libtool texinfo xxd hostapd build-essential libpcap-dev`
+7. `sudo apt install git libgmp3-dev gawk qpdf bison flex make autoconf libtool texinfo xxd hostapd build-essential libpcap-dev tcpdump`
 8. `git clone https://github.com/seemoo-lab/nexmon.git`
 9. `cd nexmon/buildtools/isl-0.10`
 10. `./configure`
